@@ -335,20 +335,41 @@ static void rumble_update(uint64_t now) {
 static void play(int side, const VibrationValue *v) {
     if (!v) rt_fatal("nn::hid::detail::SendVibrationValue: null value");
     if (side < 0) return;
-    VibrationValue c = *v;
-    if (!isfinite(c.amp_low) || !isfinite(c.amp_high) || !isfinite(c.freq_low) || !isfinite(c.freq_high)) c = vib_neutral;
+    VibrationValue value = *v;
+    if (!isfinite(value.amp_low) || !isfinite(value.amp_high) ||
+        !isfinite(value.freq_low) || !isfinite(value.freq_high)) value = vib_neutral;
     static volatile int32_t first, first_on;
     if (!plat_xchg32(&first, 1))
         rt_log("hid: first vibration value from the game: %s %.2f@%.0f Hz %.2f@%.0f Hz", side ? "right" : "left",
-               (double)c.amp_low, (double)c.freq_low, (double)c.amp_high, (double)c.freq_high);
-    if ((c.amp_low > 0.01f || c.amp_high > 0.01f) && !plat_xchg32(&first_on, 1))
+               (double)value.amp_low, (double)value.freq_low, (double)value.amp_high, (double)value.freq_high);
+    if ((value.amp_low > 0.01f || value.amp_high > 0.01f) && !plat_xchg32(&first_on, 1))
         rt_log("hid: first non-zero vibration from the game: %s %.2f@%.0f Hz %.2f@%.0f Hz", side ? "right" : "left",
-               (double)c.amp_low, (double)c.freq_low, (double)c.amp_high, (double)c.freq_high);
+               (double)value.amp_low, (double)value.freq_low, (double)value.amp_high, (double)value.freq_high);
     uint64_t now = kern_now_ns();
+
+    // Snapshot both original HD sides for the target controller before the normal-motor conversion.
+    int hd_claimed = 0;
+    {
+        static PlatMutex hd_lock = PLAT_MUTEX_INIT;
+        static VibrationValue hd_last[2] = {{0, 160, 0, 320}, {0, 160, 0, 320}};
+        static uint64_t hd_at[2];
+        plat_mutex_lock(&hd_lock);
+        hd_last[side] = value;
+        hd_at[side] = now;
+        VibrationValue snapshot[2] = {hd_last[0], hd_last[1]};
+        if (!hd_at[0] || now - hd_at[0] > RUMBLE_STALE_NS) snapshot[0] = vib_neutral;
+        if (!hd_at[1] || now - hd_at[1] > RUMBLE_STALE_NS) snapshot[1] = vib_neutral;
+        plat_mutex_unlock(&hd_lock);
+        const float left[4] = {snapshot[0].amp_low, snapshot[0].freq_low,
+                               snapshot[0].amp_high, snapshot[0].freq_high};
+        const float right[4] = {snapshot[1].amp_low, snapshot[1].freq_low,
+                                snapshot[1].amp_high, snapshot[1].freq_high};
+        hd_claimed = input_dualsense_hd(left, right, (int)(rumble_strength * 100.0f + 0.5f));
+    }
     plat_mutex_lock(&vib_lock);
-    vib_last[side] = c;
+    vib_last[side] = value;
     vib_at[side] = now;
-    rumble_update(now);
+    if (!hd_claimed) rumble_update(now);
     plat_mutex_unlock(&vib_lock);
 }
 
