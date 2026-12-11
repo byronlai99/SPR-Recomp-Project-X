@@ -54,6 +54,8 @@ typedef struct RenHdcTriggerPreset RenHdcTriggerPreset;
 void rh_trigger_preset(int side, uint8_t id, float level);
 int rh_hd_triggers_on(void);
 int rh_adaptive_triggers_active(void *pad); /* 1 = DualSense HD Triggers on (core keys dualsense_haptics, dualsense_hd_haptics, dualsense_hd_triggers); game-state trigger layers check it before rh_trigger_preset */
+/* SPR R2 effect override, serialized by the RenHDrum trigger worker to avoid competing SDL/HID reports. effect11 is 11 bytes; NULL releases ownership. */
+int rh_host_trigger_effect(void *pad, const uint8_t *effect11);
 /* The game's last rumble amplitude 0..1 (the larger of both sides' al / ah), 0 when the last sample is older than 60 ms. */
 float rh_game_rumble_amp(void);
 

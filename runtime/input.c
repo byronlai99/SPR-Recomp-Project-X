@@ -681,6 +681,7 @@ static int pad_physical(uint8_t pd[PAD_COUNT]) {
 
 static uint16_t rumble_lo, rumble_hi;   // under lock: the last game rumble sent to the pad (input_rumble)
 static uint64_t rumble_until;           // under lock: when it ends
+static SDL_Gamepad *ds5_bridge_pad;
 
 // amp 0: the effect off; otherwise the trigger vibrates at that amplitude.
 static int ds5_send(SDL_Gamepad *g, int amp) {
@@ -688,8 +689,26 @@ static int ds5_send(SDL_Gamepad *g, int amp) {
     e[0] = DS5_RIGHT_TRIGGER_BIT;
     e[DS5_RIGHT_TRIGGER_AT] = amp ? 0x06 : 0x05;
     if (amp) e[DS5_RIGHT_TRIGGER_AT + 1] = DS5_BUZZ_HZ, e[DS5_RIGHT_TRIGGER_AT + 2] = (uint8_t)amp;   // start at 0 (+3)
+#ifdef _WIN32
+    if (rh_adaptive_triggers_active(g)) {
+        ds5_bridge_pad = g;
+        return rh_host_trigger_effect(g, e + DS5_RIGHT_TRIGGER_AT);
+    }
+#endif
     return SDL_SendGamepadEffect(g, e, sizeof e);
 }
+
+#ifdef _WIN32
+static void ds5_release_bridge(SDL_Gamepad *g) {
+    if (g && ds5_bridge_pad == g) {
+        (void)rh_host_trigger_effect(g, NULL);
+        ds5_bridge_pad = NULL;
+        ds5_pad = NULL;
+        ds5_force = 0;
+        rt_log("[host] renhdrum: trigger ownership released to RenHDrum backend");
+    }
+}
+#endif
 
 static void ds5_exit(void) {
     if (ds5_pad && ds5_force) ds5_send(ds5_pad, 0);
@@ -700,20 +719,20 @@ static void ds5_triggers(void) {
     static unsigned seen = ~0u;
     static int level;   // 0 off, 1 light, 2 strong
     static uint64_t sent_at;
+    static int logged_level = -1;
     if (cfg_version() != seen) {
         seen = cfg_version();
         const char *v = cfg_value("TOTK_ADAPTIVE_TRIGGERS");
         level = !strcmp(v, "strong") ? 2 : !strcmp(v, "light") ? 1 : 0;
     }
+    if (logged_level != level) {
+        logged_level = level;
+        rt_log("[host] renhdrum: SPR R2 adaptive trigger mode %s", level == 2 ? "Strong" : level == 1 ? "Light" : "Off");
+    }
     if (ds5_pad && ds5_pad != pad) ds5_pad = NULL, ds5_force = 0;   // that gamepad went away (scan_pads closed it)
     if (!pad || SDL_GetGamepadType(pad) != SDL_GAMEPAD_TYPE_PS5) return;
 #ifdef _WIN32
-    if (rh_adaptive_triggers_active(pad)) {
-        if (ds5_pad == pad && ds5_force) ds5_send(pad, 0);
-        ds5_pad = NULL;
-        ds5_force = 0;
-        return;
-    }
+    if (!rh_adaptive_triggers_active(pad)) ds5_release_bridge(pad);
 #endif
     int amp = 0;
     if (level && SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > TRIGGER_ON) {
@@ -729,6 +748,7 @@ static void ds5_triggers(void) {
     }
     if (pad == ds5_pad && amp == ds5_force) return;
     if (!amp && pad != ds5_pad) return;   // nothing sent to this pad yet: nothing to clear
+    int was_active = pad == ds5_pad && ds5_force != 0;
     if (!ds5_send(pad, amp)) {
         static int warned;
         if (!warned) warned = 1, rt_log("input: DualSense trigger effect not sent (%s)", SDL_GetError());
@@ -737,9 +757,10 @@ static void ds5_triggers(void) {
     static int exit_hook;
     if (!exit_hook) {
         exit_hook = 1, atexit(ds5_exit);
-        rt_log("input: DualSense adaptive trigger: R2 vibrates while pulled (%s)", level == 2 ? "strong" : "light");
+        rt_log("[host] renhdrum: SPR R2 adaptive trigger active (%s)", level == 2 ? "Strong" : "Light");
     }
     ds5_pad = pad, ds5_force = amp;
+    if (was_active && !amp) rt_log("[host] renhdrum: SPR R2 adaptive trigger released");
 }
 
 // Under lock, state 1: the open gamepad's buttons (Switch bits after TOTK_PAD_LAYOUT and the TOTK_BIND_* lines) and
@@ -1013,6 +1034,14 @@ int input_rumble(uint16_t low, uint16_t high, uint32_t ms) {
     }
     plat_mutex_unlock(&lock);
     return ok;
+}
+
+void input_rumble_feedback(uint16_t low, uint16_t high, uint32_t ms) {
+    plat_mutex_lock(&lock);
+    rumble_lo = low;
+    rumble_hi = high;
+    rumble_until = plat_now_ns() + (uint64_t)ms * 1000000;
+    plat_mutex_unlock(&lock);
 }
 
 // SDL gamepad sensor axes (SDL_sensor.h, a gamepad held in front of you): x to the right, y up out of the face (lying

@@ -319,7 +319,7 @@ static float light_share(float f) { return f > 160 ? (f < 320 ? log2f(f / 160) :
 // (high) motor (light_share) and add up as energy per motor (root of the summed squares); the stronger side drives each
 // motor. A side the game has not updated for 250 ms is silent. Each send lasts 250 ms and is renewed every 50 ms while
 // the game streams, so the pad stops by itself when the game stops sending (pause, freeze). Under vib_lock.
-static void rumble_update(uint64_t now) {
+static void rumble_update(uint64_t now, int hd_claimed) {
     float heavy = 0, light = 0;
     rumble_cfg();
     for (int s = 0; s < 2 && vib_allowed; s++) {
@@ -333,6 +333,12 @@ static void rumble_update(uint64_t now) {
     }
     uint16_t lo = motor(clamp01(heavy)), hi = motor(clamp01(light));
     int changed = lo != sent_low || hi != sent_high, on = lo || hi;
+    if (hd_claimed) {
+        /* Keep SPR's trigger kick input current even when RenHDrum owns the rumble output. */
+        input_rumble_feedback(lo, hi, on ? RUMBLE_MS : 0);
+        sent_low = lo, sent_high = hi, sent_at = now;
+        return;
+    }
     if (changed ? on && now - sent_at < RUMBLE_MIN_GAP_NS : !on || now - sent_at < RUMBLE_REFRESH_NS) return;
     input_rumble(lo, hi, on ? RUMBLE_MS : 0);
     sent_low = lo, sent_high = hi, sent_at = now;
@@ -365,7 +371,7 @@ static void play(int side, const VibrationValue *v) {
     plat_mutex_lock(&vib_lock);
     vib_last[side] = value;
     vib_at[side] = now;
-    if (!hd_claimed) rumble_update(now);
+    rumble_update(now, hd_claimed);
     plat_mutex_unlock(&vib_lock);
 }
 
@@ -442,7 +448,7 @@ static void ov_vib_permit(Cpu *c) {
 #ifdef _WIN32
     rh_permit(on);
 #endif
-    rumble_update(kern_now_ns());
+    rumble_update(kern_now_ns(), 0);
     plat_mutex_unlock(&vib_lock);
     ret_x(c, 0);
 }

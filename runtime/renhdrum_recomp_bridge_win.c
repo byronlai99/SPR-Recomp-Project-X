@@ -759,6 +759,10 @@ typedef struct RhDsSlot {
     uint8_t preset_last[2][11];   /* the last bytes a running preset sent (6a: back after a layer-1 effect) */
     uint8_t tri_last[2][11];
     int tri_last_valid[2];
+    int host_trigger_owned[2];
+    uint8_t host_trigger_effect[2][11];
+    uint8_t host_trigger_last[2][11];
+    int host_trigger_last_valid[2];
     int dir_active[2];
     uint8_t bt_effect[2][11];
     int bt_effect_set[2];
@@ -1626,6 +1630,17 @@ static void rh_ds_trigger_step(int slot_idx, int64_t now_us, int is_right,
             }
         }
         bt36 = slot->bt_report36;
+        if (slot->host_trigger_owned[is_right]) {
+            if (!slot->host_trigger_last_valid[is_right] ||
+                memcmp(slot->host_trigger_last[is_right], slot->host_trigger_effect[is_right], 11) != 0) {
+                memcpy(effect11, slot->host_trigger_effect[is_right], 11);
+                memcpy(slot->host_trigger_last[is_right], effect11, 11);
+                slot->host_trigger_last_valid[is_right] = 1;
+                changed = 1;
+            } else {
+                changed = 0;
+            }
+        }
         joy = slot->joy;
     }
     ReleaseSRWLockExclusive(&slot->lock);
@@ -1712,6 +1727,10 @@ static int rh_ds_detach_slot(int slot_idx, int untrack_pad) {
     slot->preset_active[0] = slot->preset_active[1] = 0;
     slot->pulse_until_ms[0] = slot->pulse_until_ms[1] = 0;
     slot->tri_last_valid[0] = slot->tri_last_valid[1] = 0;
+    slot->host_trigger_owned[0] = slot->host_trigger_owned[1] = 0;
+    slot->host_trigger_last_valid[0] = slot->host_trigger_last_valid[1] = 0;
+    memset(slot->host_trigger_effect, 0, sizeof(slot->host_trigger_effect));
+    memset(slot->host_trigger_last, 0, sizeof(slot->host_trigger_last));
     slot->dir_active[0] = slot->dir_active[1] = 0;
     memset(slot->tri_last, 0, sizeof(slot->tri_last));
     InterlockedExchange(&slot->bt_run, 0);
@@ -2998,6 +3017,10 @@ void rh_attach(void *pad) {
             slot->preset_active[0] = slot->preset_active[1] = 0;
             slot->pulse_until_ms[0] = slot->pulse_until_ms[1] = 0;
             slot->tri_last_valid[0] = slot->tri_last_valid[1] = 0;
+            slot->host_trigger_owned[0] = slot->host_trigger_owned[1] = 0;
+            slot->host_trigger_last_valid[0] = slot->host_trigger_last_valid[1] = 0;
+            memset(slot->host_trigger_effect, 0, sizeof(slot->host_trigger_effect));
+            memset(slot->host_trigger_last, 0, sizeof(slot->host_trigger_last));
             slot->dir_active[0] = slot->dir_active[1] = 0;
             memset(slot->tri_last, 0, sizeof(slot->tri_last));
             slot->tri_last[0][0] = 0x05;
@@ -3068,6 +3091,10 @@ void rh_attach(void *pad) {
         slot->preset_active[0] = slot->preset_active[1] = 0;
         slot->pulse_until_ms[0] = slot->pulse_until_ms[1] = 0;
         slot->tri_last_valid[0] = slot->tri_last_valid[1] = 0;
+        slot->host_trigger_owned[0] = slot->host_trigger_owned[1] = 0;
+        slot->host_trigger_last_valid[0] = slot->host_trigger_last_valid[1] = 0;
+        memset(slot->host_trigger_effect, 0, sizeof(slot->host_trigger_effect));
+        memset(slot->host_trigger_last, 0, sizeof(slot->host_trigger_last));
         slot->dir_active[0] = slot->dir_active[1] = 0;
         memset(slot->tri_last, 0, sizeof(slot->tri_last));
         slot->tri_last[0][0] = 0x05;
@@ -3621,6 +3648,36 @@ int rh_adaptive_triggers_active(void *pad) {
                      rh_ds_slots[i].tri[0] != NULL && rh_ds_slots[i].tri[1] != NULL;
         ReleaseSRWLockShared(&rh_ds_slots[i].lock);
         if (active) return 1;
+    }
+    return 0;
+}
+
+int rh_host_trigger_effect(void *pad, const uint8_t *effect11) {
+    if (!pad) return 0;
+    for (int i = 0; i < RH_MAX_PADS; i++) {
+        RhDsSlot *slot = &rh_ds_slots[i];
+        AcquireSRWLockExclusive(&slot->tri_lock);
+        AcquireSRWLockExclusive(&slot->lock);
+        int matched = slot->active && slot->pad == pad && slot->tri[1] != NULL;
+        int ownership_changed = 0;
+        if (matched) {
+            if (effect11) {
+                ownership_changed = !slot->host_trigger_owned[1];
+                slot->host_trigger_owned[1] = 1;
+                memcpy(slot->host_trigger_effect[1], effect11, 11);
+            } else {
+                ownership_changed = slot->host_trigger_owned[1] != 0;
+                slot->host_trigger_owned[1] = 0;
+                slot->host_trigger_last_valid[1] = 0;
+            }
+        }
+        ReleaseSRWLockExclusive(&slot->lock);
+        ReleaseSRWLockExclusive(&slot->tri_lock);
+        if (matched) {
+            if (ownership_changed) hos_log("[host] renhdrum: SPR R2 trigger ownership %s",
+                                             effect11 ? "transferred to RenHDrum bridge" : "released");
+            return 1;
+        }
     }
     return 0;
 }
