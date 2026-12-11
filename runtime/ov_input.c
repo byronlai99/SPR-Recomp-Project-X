@@ -14,6 +14,9 @@
 #include "cfg.h"
 #include "host.h"
 #include "input.h"
+#ifdef _WIN32
+#include "renhdrum_recomp_bridge.h"
+#endif
 #include "ov.h"
 #include "platform/platform.h"
 
@@ -217,6 +220,9 @@ static void rumble_cfg(void) {
     rumble_cfg_seen = v;
     rumble_strength = cfg_float("TOTK_RUMBLE_STRENGTH", 0, 300) / 100;
     rumble_curve = cfg_float("TOTK_RUMBLE_CURVE", 0.2f, 1.5f);
+#ifdef _WIN32
+    rh_set_legacy_strength((int)(rumble_strength * 100.0f + 0.5f));
+#endif
     int trig = input_rumble_triggers_enabled();
     if (!plat_xchg32(&rumble_cfg_logged, 1))
         rt_log("hid: rumble strength %.0f%%, curve %.2f, triggers %s", rumble_strength * 100, rumble_curve, trig ? "on" : "off");
@@ -347,25 +353,15 @@ static void play(int side, const VibrationValue *v) {
                (double)value.amp_low, (double)value.freq_low, (double)value.amp_high, (double)value.freq_high);
     uint64_t now = kern_now_ns();
 
-    // Snapshot both original HD sides for the target controller before the normal-motor conversion.
+    // Feed the raw guest sample to RenHDrum before normal-motor conversion. Its per-pad
+    // claim suppresses the fallback, while unsupported devices keep the existing SDL path.
     int hd_claimed = 0;
-    {
-        static PlatMutex hd_lock = PLAT_MUTEX_INIT;
-        static VibrationValue hd_last[2] = {{0, 160, 0, 320}, {0, 160, 0, 320}};
-        static uint64_t hd_at[2];
-        plat_mutex_lock(&hd_lock);
-        hd_last[side] = value;
-        hd_at[side] = now;
-        VibrationValue snapshot[2] = {hd_last[0], hd_last[1]};
-        if (!hd_at[0] || now - hd_at[0] > RUMBLE_STALE_NS) snapshot[0] = vib_neutral;
-        if (!hd_at[1] || now - hd_at[1] > RUMBLE_STALE_NS) snapshot[1] = vib_neutral;
-        plat_mutex_unlock(&hd_lock);
-        const float left[4] = {snapshot[0].amp_low, snapshot[0].freq_low,
-                               snapshot[0].amp_high, snapshot[0].freq_high};
-        const float right[4] = {snapshot[1].amp_low, snapshot[1].freq_low,
-                                snapshot[1].amp_high, snapshot[1].freq_high};
-        hd_claimed = input_dualsense_hd(left, right, (int)(rumble_strength * 100.0f + 0.5f));
-    }
+#ifdef _WIN32
+    rumble_cfg();
+    hd_claimed = rh_vibration(side, rumble_strength > 0.0f ? value.amp_low : 0.0f,
+                              value.freq_low, rumble_strength > 0.0f ? value.amp_high : 0.0f,
+                              value.freq_high);
+#endif
     plat_mutex_lock(&vib_lock);
     vib_last[side] = value;
     vib_at[side] = now;
@@ -443,6 +439,9 @@ static void ov_vib_permit(Cpu *c) {
     int on = (arg_x(c, 0) & 0xff) != 0;
     plat_mutex_lock(&vib_lock);
     vib_allowed = on;
+#ifdef _WIN32
+    rh_permit(on);
+#endif
     rumble_update(kern_now_ns());
     plat_mutex_unlock(&vib_lock);
     ret_x(c, 0);

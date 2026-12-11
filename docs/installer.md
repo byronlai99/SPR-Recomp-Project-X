@@ -68,7 +68,7 @@ program), or setup stops with `dkb.nup_zstd`.
 8. **Cleanup.** Remove the owned work folders. The generated C and the objects stay, so a newer runtime recompiles
    only the runtime. Setup does not start the game.
 
-The Windows setup bundle includes the RenHDrum 0.7.2 runtime DLL. The installer copies it beside `spr-recomp.exe`, where the Bluetooth HD haptics loader finds it. If the DLL cannot load or the controller is not a supported Bluetooth DualSense, standard rumble remains the fallback.
+The Windows setup bundle includes the RenHDrum 0.7.2 runtime DLL. The installer copies it beside `spr-recomp.exe`; the runtime uses the official bridge for supported DualSense USB/Bluetooth HD Haptics, Switch Pro USB/Bluetooth HD Rumble and Xbox rumble conversion. If the DLL, ABI or backend is unavailable, standard SDL rumble remains the fallback. Linux keeps its existing SDL rumble path.
 
 The install folder holds `spr-recomp.exe`, its runtime DLLs, `exefs/`, `romfs/`, `romfs-index.bin`,
 `seed-nvn2.bin`, `dkb.ini`, `spr-install.json` and `shader-cache/`. Saves and further caches are created beside the

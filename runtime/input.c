@@ -14,9 +14,7 @@
 #include <SDL3/SDL.h>
 
 #ifdef _WIN32
-#include <SDL3/SDL_hidapi.h>
-#include <windows.h>
-#include <wchar.h>
+#include "renhdrum_recomp_bridge.h"
 #endif
 
 
@@ -42,219 +40,6 @@ static uint64_t next_scan;
 static int pad_rumble;               // the open gamepad has rumble motors
 
 
-#ifdef _WIN32
-// RenHDrum 0.7.x DualSense Bluetooth HD haptics (HID 0x32).
-// The USB four-channel audio path is deliberately not changed here.
-typedef struct RhDualSenseDsp RhDualSenseDsp;
-typedef uint32_t (*RhVersionFn)(void);
-typedef RhDualSenseDsp *(*RhCreateFn)(int32_t, bool);
-typedef void (*RhDestroyFn)(RhDualSenseDsp *);
-typedef int32_t (*RhSetHalfFn)(RhDualSenseDsp *, bool, float, float, float, float);
-typedef int32_t (*RhBuildBtReportFn)(RhDualSenseDsp *, uint8_t, uint8_t *);
-typedef struct {
-    RhVersionFn version;
-    RhCreateFn create;
-    RhDestroyFn destroy;
-    RhSetHalfFn set_half;
-    RhBuildBtReportFn build_bt_report;
-} RhBtApi;
-
-static RhBtApi rh_api;
-static HMODULE rh_module;
-static PlatMutex rh_mutex = PLAT_MUTEX_INIT;
-static PlatThread *rh_worker_thread;
-static volatile int32_t rh_worker_running;
-static SDL_hid_device *rh_hid;
-static RhDualSenseDsp *rh_dsp;
-static int rh_dsp_strength = -1;
-static volatile int32_t rh_force_fallback;
-static SDL_JoystickID rh_joystick_id;
-static uint64_t rh_last_signal_ns;
-static uint64_t rh_last_open_attempt_ns;
-static uint64_t rh_stats_start_ns;
-static uint32_t rh_reports, rh_failures;
-
-#define RH_RENHDRUM_ABI 0x000700u
-#define RH_PERIOD_NS 10666666ull
-#define RH_TAIL_NS 2000000000ull
-#define RH_BT_REPORT_SIZE 142u
-
-static bool rh_load_library(void) {
-    wchar_t exe_path[32768];
-    wchar_t dll_path[32768];
-    DWORD n;
-    wchar_t *slash;
-    FARPROC proc;
-    uint32_t version;
-
-    if (rh_module) return true;
-    n = GetModuleFileNameW(NULL, exe_path, (DWORD)(sizeof(exe_path) / sizeof(exe_path[0])));
-    if (!n || n >= sizeof(exe_path) / sizeof(exe_path[0])) return false;
-
-    memcpy(dll_path, exe_path, (n + 1) * sizeof(wchar_t));
-    slash = wcsrchr(dll_path, L'\\');
-    {
-        wchar_t *other_slash = wcsrchr(dll_path, L'/');
-        if (!slash || (other_slash && other_slash > slash)) slash = other_slash;
-    }
-    if (!slash) return false;
-    slash[1] = L'\0';
-    if (wcslen(dll_path) + 12 >= sizeof(dll_path) / sizeof(dll_path[0])) return false;
-    wcscat(dll_path, L"renhdrum.dll");
-
-    rh_module = LoadLibraryExW(dll_path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!rh_module) {
-        rt_log("[host] renhdrum: renhdrum.dll could not be loaded (error %lu)", GetLastError());
-        return false;
-    }
-
-    proc = GetProcAddress(rh_module, "renhdrum_version");
-    rh_api.version = (RhVersionFn)proc;
-    proc = GetProcAddress(rh_module, "renhdrum_dualsense_dsp_create");
-    rh_api.create = (RhCreateFn)proc;
-    proc = GetProcAddress(rh_module, "renhdrum_dualsense_dsp_destroy");
-    rh_api.destroy = (RhDestroyFn)proc;
-    proc = GetProcAddress(rh_module, "renhdrum_dualsense_dsp_set_half_target");
-    rh_api.set_half = (RhSetHalfFn)proc;
-    proc = GetProcAddress(rh_module, "renhdrum_dualsense_dsp_build_bt_report");
-    rh_api.build_bt_report = (RhBuildBtReportFn)proc;
-
-    if (!rh_api.version || !rh_api.create || !rh_api.destroy || !rh_api.set_half || !rh_api.build_bt_report) {
-        rt_log("[host] renhdrum: DLL lacks the RenHDrum 0.7 DualSense Bluetooth API");
-        FreeLibrary(rh_module);
-        rh_module = NULL;
-        memset(&rh_api, 0, sizeof(rh_api));
-        return false;
-    }
-
-    version = rh_api.version();
-    if ((version >> 16) != (RH_RENHDRUM_ABI >> 16) || version < RH_RENHDRUM_ABI) {
-        rt_log("[host] renhdrum: DLL version %u.%u.%u is incompatible; this build requires 0.7.x",
-               (version >> 16) & 255, (version >> 8) & 255, version & 255);
-        FreeLibrary(rh_module);
-        rh_module = NULL;
-        memset(&rh_api, 0, sizeof(rh_api));
-        return false;
-    }
-
-    rt_log("[host] renhdrum: RenHDrum %u.%u.%u loaded (ABI 0x000700)",
-           (version >> 16) & 255, (version >> 8) & 255, version & 255);
-    return true;
-}
-
-static void rh_worker(void *arg) {
-    uint64_t next = plat_now_ns();
-    uint8_t report[RH_BT_REPORT_SIZE];
-    unsigned failures_in_row = 0;
-    (void)arg;
-    rh_stats_start_ns = next;
-
-    while (__atomic_load_n(&rh_worker_running, __ATOMIC_ACQUIRE)) {
-        int32_t built;
-        uint64_t now;
-        int stop = 0;
-
-        next += RH_PERIOD_NS;
-        plat_mutex_lock(&rh_mutex);
-        if (!__atomic_load_n(&rh_worker_running, __ATOMIC_ACQUIRE) || !rh_hid || !rh_dsp) {
-            plat_mutex_unlock(&rh_mutex);
-            break;
-        }
-
-        built = rh_api.build_bt_report(rh_dsp, 0xFF, report);
-        now = plat_now_ns();
-        if (built == 1) rh_last_signal_ns = now;
-        if (built >= 0 && rh_last_signal_ns && now - rh_last_signal_ns < RH_TAIL_NS) {
-            const int written = SDL_hid_write(rh_hid, report, sizeof(report));
-            if (written < 0) {
-                ++rh_failures;
-                if (++failures_in_row >= 50) {
-                    rt_log("[host] renhdrum: 50 consecutive Bluetooth HID writes failed; falling back to normal rumble");
-                    __atomic_store_n(&rh_force_fallback, 1, __ATOMIC_RELEASE);
-                    stop = 1;
-                }
-            } else {
-                ++rh_reports;
-                failures_in_row = 0;
-            }
-        }
-        plat_mutex_unlock(&rh_mutex);
-
-        if (now - rh_stats_start_ns >= 5000000000ull) {
-            if (rh_reports || rh_failures)
-                rt_log("[host] renhdrum: dualsense bt haptics: %u reports/s, %u failed",
-                       rh_reports / 5, rh_failures);
-            rh_reports = rh_failures = 0;
-            rh_stats_start_ns = now;
-        }
-        if (stop) break;
-
-        now = plat_now_ns();
-        if (next > now) plat_wait_ns(next - now);
-        else next = now;
-    }
-    __atomic_store_n(&rh_worker_running, 0, __ATOMIC_RELEASE);
-}
-
-static void rh_close(void) {
-    PlatThread *thread;
-
-    __atomic_store_n(&rh_worker_running, 0, __ATOMIC_RELEASE);
-    thread = rh_worker_thread;
-    rh_worker_thread = NULL;
-    if (thread) plat_thread_join(thread);
-
-    plat_mutex_lock(&rh_mutex);
-    if (rh_hid) SDL_hid_close(rh_hid);
-    rh_hid = NULL;
-    if (rh_dsp) rh_api.destroy(rh_dsp);
-    rh_dsp = NULL;
-    rh_dsp_strength = -1;
-    rh_joystick_id = 0;
-    __atomic_store_n(&rh_force_fallback, 0, __ATOMIC_RELEASE);
-    plat_mutex_unlock(&rh_mutex);
-}
-
-static bool rh_open(const char *path, SDL_JoystickID id, int strength) {
-    SDL_hid_device *hid;
-    RhDualSenseDsp *dsp;
-    int volume = strength < 10 ? 10 : strength > 100 ? 100 : strength;
-
-    if (!path || !*path || !rh_load_library()) return false;
-    hid = SDL_hid_open_path(path);
-    if (!hid) {
-        rt_log("[host] renhdrum: DualSense Bluetooth HID open failed: %s", SDL_GetError());
-        return false;
-    }
-
-    dsp = rh_api.create(volume, false);
-    if (!dsp) {
-        SDL_hid_close(hid);
-        rt_log("[host] renhdrum: DualSense DSP creation failed");
-        return false;
-    }
-
-    __atomic_store_n(&rh_force_fallback, 0, __ATOMIC_RELEASE);
-    plat_mutex_lock(&rh_mutex);
-    rh_hid = hid;
-    rh_dsp = dsp;
-    rh_dsp_strength = volume;
-    rh_joystick_id = id;
-    rh_last_signal_ns = 0;
-    plat_mutex_unlock(&rh_mutex);
-
-    __atomic_store_n(&rh_worker_running, 1, __ATOMIC_RELEASE);
-    rh_worker_thread = plat_thread_new(rh_worker, NULL, "renhdrum bt haptics");
-    if (!rh_worker_thread) {
-        __atomic_store_n(&rh_worker_running, 0, __ATOMIC_RELEASE);
-        rh_close();
-        return false;
-    }
-
-    rt_log("[host] renhdrum: DualSense Bluetooth HD haptics active (HID report 0x32, 10.667 ms)");
-    return true;
-}
-#endif
 
 static volatile int32_t pad_labels[4];  // ... and the labels of its south, east, west, north buttons (PAD_LABEL_*), any thread
 static int pad_east_a;               // ... and labels its east face button A (Nintendo layout under TOTK_PAD_LAYOUT=auto)
@@ -682,7 +467,11 @@ static int known_no_motion(SDL_JoystickID id) {
 
 static void close_pad(const char *why) {
 #ifdef _WIN32
-    if (pad && rh_joystick_id == SDL_GetGamepadID(pad)) rh_close();
+    if (pad) {
+        (void)rh_detach(pad);
+        const char *name = SDL_GetGamepadName(pad);
+        rt_log("renhdrum: controller %s detached", name ? name : "unknown");
+    }
 #endif
     SDL_CloseGamepad(pad); pad = NULL; sensor_pad = 0; sensor_ok = 0; pad_motion = 0;
     ds5_pad = NULL, ds5_force = 0;   // closed with it: no effect to clear at exit
@@ -727,6 +516,18 @@ static void scan_pads(void) {
     if (found) pad = found;
     else if (fallback) pad = fallback;
     else return;   // nothing new: the open gamepad (if any) stays
+#ifdef _WIN32
+    if (pad) {
+        rh_attach(pad);
+        const char *name = SDL_GetGamepadName(pad);
+        const char *mode = SDL_GetGamepadConnectionState(pad) == SDL_JOYSTICK_CONNECTION_WIRELESS
+                               ? "Bluetooth" : "USB/wired";
+        if (rh_is_active(pad))
+            rt_log("renhdrum: controller %s (%s), selected RenHDrum backend", name ? name : "unknown", mode);
+        else
+            rt_log("renhdrum: controller %s (%s), standard SDL rumble fallback", name ? name : "unknown", mode);
+    }
+#endif
     pad_motion = has_motion(pad) && !steam_hidden_id(SDL_GetGamepadID(pad));   // 0 keeps the rescan going
     pad_rumble = SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
     pad_east_a = SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
@@ -823,6 +624,12 @@ static void start(void) {
     steam_reveal();
     if (!SDL_Init(SDL_INIT_GAMEPAD)) { state = -1; rt_log("input: SDL gamepad init failed (%s), keyboard only", SDL_GetError()); }
     else state = 1;
+#ifdef _WIN32
+    if (state == 1) {
+        rh_set_switch_gen(2);
+        (void)rh_load();
+    }
+#endif
     if (state == 1) test_pad_attach();
     if (state == 1) {
         scan_pads();
@@ -900,6 +707,14 @@ static void ds5_triggers(void) {
     }
     if (ds5_pad && ds5_pad != pad) ds5_pad = NULL, ds5_force = 0;   // that gamepad went away (scan_pads closed it)
     if (!pad || SDL_GetGamepadType(pad) != SDL_GAMEPAD_TYPE_PS5) return;
+#ifdef _WIN32
+    if (rh_adaptive_triggers_active(pad)) {
+        if (ds5_pad == pad && ds5_force) ds5_send(pad, 0);
+        ds5_pad = NULL;
+        ds5_force = 0;
+        return;
+    }
+#endif
     int amp = 0;
     if (level && SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > TRIGGER_ON) {
         uint64_t now = plat_now_ns();
@@ -1185,84 +1000,6 @@ int input_rumble_triggers_enabled(void) {
 }
 
 
-int input_dualsense_hd(const float left[4], const float right[4], int strength) {
-#ifdef _WIN32
-    if (!left || !right) return 0;
-    plat_mutex_lock(&lock);
-    if (!state) start();
-
-    SDL_Gamepad *target = NULL;
-    SDL_JoystickID id = 0;
-    char path[1024] = {0};
-    SDL_Gamepad *candidates[2] = {pad, motion_extra};
-    for (size_t i = 0; i < 2; ++i) {
-        SDL_Gamepad *candidate = candidates[i];
-        if (candidate && SDL_GamepadConnected(candidate) &&
-            SDL_GetGamepadType(candidate) == SDL_GAMEPAD_TYPE_PS5 &&
-            SDL_GetGamepadConnectionState(candidate) == SDL_JOYSTICK_CONNECTION_WIRELESS) {
-            target = candidate;
-            id = SDL_GetGamepadID(candidate);
-            SDL_Joystick *joy = SDL_GetGamepadJoystick(candidate);
-            const char *device_path = joy ? SDL_GetJoystickPath(joy) : NULL;
-            if (device_path) snprintf(path, sizeof(path), "%s", device_path);
-            if (path[0]) break;
-        }
-    }
-
-    if (target && path[0]) {
-        if (__atomic_load_n(&rh_force_fallback, __ATOMIC_ACQUIRE)) rh_close();
-        if (rh_joystick_id && rh_joystick_id != id) rh_close();
-        const uint64_t now = plat_now_ns();
-        if (!rh_hid && (!rh_last_open_attempt_ns || now - rh_last_open_attempt_ns >= 3000000000ull)) {
-            rh_last_open_attempt_ns = now;
-            (void)rh_open(path, id, strength);
-        }
-        if (rh_hid && rh_joystick_id == id) {
-            const int volume = strength < 10 ? 10 : strength > 100 ? 100 : strength;
-            int ready = 0;
-            plat_mutex_lock(&rh_mutex);
-            if (rh_dsp && rh_dsp_strength != volume) {
-                RhDualSenseDsp *replacement = rh_api.create(volume, false);
-                if (replacement) {
-                    rh_api.destroy(rh_dsp);
-                    rh_dsp = replacement;
-                    rh_dsp_strength = volume;
-                    rh_last_signal_ns = 0;
-                } else {
-                    rt_log("[host] renhdrum: could not apply new DualSense haptics volume");
-                }
-            }
-            if (rh_dsp) {
-                if (strength <= 0) rh_last_signal_ns = 0;
-                for (int side = 0; side < 2; ++side) {
-                    const float *v = side ? right : left;
-                    const float al = v[0] > 0.0f ? (v[0] < 1.0f ? v[0] : 1.0f) : 0.0f;
-                    const float ah = v[2] > 0.0f ? (v[2] < 1.0f ? v[2] : 1.0f) : 0.0f;
-                    const float fl = v[1] > 0.0f ? v[1] : 160.0f;
-                    const float fh = v[3] > 0.0f ? v[3] : 320.0f;
-                    rh_api.set_half(rh_dsp, side != 0, strength > 0 ? al : 0.0f,
-                                    fl, strength > 0 ? ah : 0.0f, fh);
-                }
-                ready = 1;
-            }
-            plat_mutex_unlock(&rh_mutex);
-            if (ready) {
-                plat_mutex_unlock(&lock);
-                return 1;
-            }
-            rh_close();
-        }
-    } else if (rh_joystick_id) {
-        rh_close();
-    }
-
-    plat_mutex_unlock(&lock);
-#else
-    (void)left; (void)right; (void)strength;
-#endif
-    return 0;
-}
-
 int input_rumble(uint16_t low, uint16_t high, uint32_t ms) {
     int ok = 0;
     static int triggers = -1;
@@ -1301,18 +1038,12 @@ static SDL_Gamepad *motion_source(void) {
     static SDL_JoystickID rejected[8];
     if (motion_extra && !SDL_GamepadConnected(motion_extra)) {
         rt_log("input: \"%s\" (motion only) disconnected", SDL_GetGamepadName(motion_extra));
-#ifdef _WIN32
-        if (rh_joystick_id == SDL_GetGamepadID(motion_extra)) rh_close();
-#endif
         SDL_CloseGamepad(motion_extra);
         motion_extra = NULL;
     }
     int pad_on = pad && SDL_GamepadConnected(pad);
     if (pad_on && has_motion(pad) && !(steam_hidden_n && steam_virtual(pad))) {
         if (motion_extra) {
-#ifdef _WIN32
-            if (rh_joystick_id == SDL_GetGamepadID(motion_extra)) rh_close();
-#endif
             SDL_CloseGamepad(motion_extra);
             motion_extra = NULL;
         }
@@ -1431,4 +1162,17 @@ void input_motion_start(void) {
         }
     }
     plat_mutex_unlock(&lock);
+}
+
+
+void input_shutdown(void) {
+#ifdef _WIN32
+    plat_mutex_lock(&lock);
+    if (pad) (void)rh_detach(pad);
+    ds5_exit();
+    rh_shutdown();
+    static volatile int32_t shutdown_logged;
+    if (!plat_xchg32(&shutdown_logged, 1)) rt_log("renhdrum: shutdown complete");
+    plat_mutex_unlock(&lock);
+#endif
 }
