@@ -367,7 +367,10 @@ def preflight(layout, options, dest, temp, rep):
         missing += [p for p in (layout.deps / 'include', layout.deps / 'lib') if not p.is_dir()]
     if os.name == 'nt':
         names = {p.name for p in layout.dlls}
-        if not {'SDL3.dll', 'libopus-0.dll'} <= names:
+        required_dlls = {'SDL3.dll', 'libopus-0.dll'}
+        if not layout.dev:
+            required_dlls.add('renhdrum.dll')
+        if not required_dlls <= names:
             raise InstallError('dkb.dlls_missing')
     if missing:
         raise InstallError('dkb.tools_missing', paths='; '.join(map(str, missing)))
@@ -426,6 +429,8 @@ def run_tool(ctx, step, command, env=None, cwd=None, name=None):
 
 
 class Check(B.Check):
+    allow_v2 = True
+
     def run(self, ctx):
         disk = lambda path: next(p for p in (path, *path.parents) if p.exists())
         dest_disk, temp_disk = disk(ctx.dest), disk(ctx.temp)
